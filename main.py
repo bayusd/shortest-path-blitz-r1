@@ -1,5 +1,4 @@
 import os
-from heapq import heappush, heappop
 
 
 def main():
@@ -9,7 +8,7 @@ def main():
     name = names[0]
     data = open(indir + '/' + name, 'rb').read()
     nums = None
-    if len(data) > 200000:
+    if len(data) > 30000:
         try:
             import _json
 
@@ -36,11 +35,22 @@ def main():
     M = nums[1]
     Q = nums[2]
     end = 3 + 3 * M
+    oid = name[:-3] if name.endswith('.in') else name
+
+    if M == 0:
+        ans = ['0' if s == t else '-1'
+               for s, t in zip(nums[end::2], nums[end + 1::2])]
+        with open(outdir + '/' + oid + '.out', 'w') as f:
+            f.write('\n'.join(ans))
+        os._exit(0)
 
     adj = [[] for _ in range(N)]
     indeg = [0] * N
     maxw = 0
-    for u, v, w in zip(nums[3:end:3], nums[4:end:3], nums[5:end:3]):
+    it = iter(nums[3:end])
+    for u in it:
+        v = next(it)
+        w = next(it)
         if u != v:
             adj[u].append((w << 15) | v)
             indeg[v] += 1
@@ -57,18 +67,15 @@ def main():
             g.append(qi)
 
     # Chain compression: contract maximal paths of indeg==1/outdeg==1 nodes.
-    internal = bytearray(N)
-    n_internal = 0
-    for u in range(N):
-        if indeg[u] == 1 and len(adj[u]) == 1:
-            internal[u] = 1
-            n_internal += 1
+    internal = bytearray(1 if (indeg[u] == 1 and len(adj[u]) == 1) else 0
+                         for u in range(N))
+    n_internal = sum(internal)
     chain_of = [-1] * N
     prefix = [0] * N
     chains = []
     cadj = adj
     cmaxw = maxw
-    if n_internal >= 2000 and n_internal * len(groups) >= 40000:
+    if n_internal >= 1200 and n_internal * 6 >= N and n_internal * len(groups) >= 9000:
         cadj = [None] * N
         cmaxw = 0
         ok = True
@@ -77,52 +84,40 @@ def main():
                 cadj[u] = []
                 continue
             a = adj[u]
-            has = False
-            for e in a:
-                if internal[e & 32767]:
-                    has = True
-                    break
-            if not has:
-                cadj[u] = a
-                for e in a:
-                    w = e >> 15
-                    if w > cmaxw:
-                        cmaxw = w
-                continue
-            na = []
-            for e in a:
+            na = None
+            for i, e in enumerate(a):
                 v = e & 32767
                 w = e >> 15
                 if not internal[v]:
-                    na.append(e)
                     if w > cmaxw:
                         cmaxw = w
-                else:
-                    nodes = []
-                    p = w
-                    cur = v
-                    steps = 0
-                    while internal[cur]:
-                        nodes.append((cur, p))
-                        e2 = adj[cur][0]
-                        p += e2 >> 15
-                        cur = e2 & 32767
-                        steps += 1
-                        if steps > N:
-                            ok = False
-                            break
-                    if not ok:
+                    if na is not None:
+                        na.append(e)
+                    continue
+                if na is None:
+                    na = a[:i]
+                ci = len(chains)
+                p = w
+                cur = v
+                steps = 0
+                while internal[cur]:
+                    chain_of[cur] = ci
+                    prefix[cur] = p
+                    e2 = adj[cur][0]
+                    p += e2 >> 15
+                    cur = e2 & 32767
+                    steps += 1
+                    if steps > N:
+                        ok = False
                         break
-                    ci = len(chains)
-                    chains.append((u, cur, p))
-                    for node, pp in nodes:
-                        chain_of[node] = ci
-                        prefix[node] = pp
-                    if cur != u:
-                        na.append((p << 15) | cur)
-                        if p > cmaxw:
-                            cmaxw = p
-            cadj[u] = na
+                if not ok:
+                    break
+                chains.append((u, cur, p))
+                if cur != u:
+                    na.append((p << 15) | cur)
+                    if p > cmaxw:
+                        cmaxw = p
+            cadj[u] = a if na is None else na
             if not ok:
                 break
         if ok:
@@ -142,16 +137,29 @@ def main():
     else:
         internal = bytearray(N)
 
-    ans = [0] * Q
+    cn_of = list(range(N))
+    add_of = [0] * N
+    if chains:
+        for t in range(N):
+            if internal[t]:
+                cn_of[t] = chains[chain_of[t]][0]
+                add_of[t] = prefix[t]
+
+    ans = [None] * Q
     INF = 1 << 62
     dist = [INF] * N
     tmark = [0] * N
+    tseen = [0] * N
     stamp = 0
-    hp = heappush
-    hpop = heappop
 
     if cmaxw <= 1024:
-        B = cmaxw + 1
+        from heapq import heappush, heappop, heapify
+        hp = heappush
+        hpop = heappop
+        B = 1
+        while B <= cmaxw:
+            B <<= 1
+        mask = B - 1
         buckets = [[] for _ in range(B)]
         for src, qlist in groups.items():
             stamp += 1
@@ -165,36 +173,50 @@ def main():
                 seed_node = src
                 seed_d = 0
                 src_p = 0
+            uniq = []
             remaining = 0
-            pending = []
-            for qi in qlist:
-                t = ts[qi]
-                if src_ci >= 0 and chain_of[t] == src_ci and prefix[t] >= src_p:
-                    ans[qi] = prefix[t] - src_p
-                else:
-                    pending.append(qi)
-                    cn = chains[chain_of[t]][0] if internal[t] else t
-                    if tmark[cn] != stamp:
-                        tmark[cn] = stamp
+            if chains:
+                pend = []
+                for qi in qlist:
+                    t = ts[qi]
+                    if src_ci >= 0 and chain_of[t] == src_ci and prefix[t] >= src_p:
+                        ans[qi] = str(prefix[t] - src_p)
+                    else:
+                        pend.append(qi)
+                        if tseen[t] != stamp:
+                            tseen[t] = stamp
+                            uniq.append(t)
+                            cn = cn_of[t]
+                            if tmark[cn] != stamp:
+                                tmark[cn] = stamp
+                                remaining += 1
+            else:
+                pend = qlist
+                for qi in qlist:
+                    t = ts[qi]
+                    if tseen[t] != stamp:
+                        tseen[t] = stamp
+                        uniq.append(t)
+                        tmark[t] = stamp
                         remaining += 1
             dist[seed_node] = seed_d
             touched = [seed_node]
             limit = seed_d + 200000
             cur = seed_d
-            b0 = seed_d % B
+            b0 = seed_d & mask
             buckets[b0].append(seed_node)
             used = [b0]
             pending_n = 1
-            done = True
+            switched = False
             while pending_n:
-                b = buckets[cur % B]
+                b = buckets[cur & mask]
                 while not b:
                     cur += 1
                     if cur > limit:
                         break
-                    b = buckets[cur % B]
+                    b = buckets[cur & mask]
                 if cur > limit:
-                    done = False
+                    switched = True
                     break
                 u = b.pop()
                 pending_n -= 1
@@ -209,10 +231,9 @@ def main():
                     v = e & 32767
                     nd = cur + (e >> 15)
                     if nd < dist[v]:
-                        if dist[v] == INF:
-                            touched.append(v)
+                        touched.append(v)
                         dist[v] = nd
-                        bi = nd % B
+                        bi = nd & mask
                         bb = buckets[bi]
                         if not bb:
                             used.append(bi)
@@ -220,19 +241,9 @@ def main():
                         pending_n += 1
             for idx in used:
                 del buckets[idx][:]
-            if not done:
-                for v in touched:
-                    dist[v] = INF
-                remaining = 0
-                for qi in pending:
-                    t = ts[qi]
-                    cn = chains[chain_of[t]][0] if internal[t] else t
-                    if tmark[cn] != stamp:
-                        tmark[cn] = stamp
-                        remaining += 1
-                dist[seed_node] = seed_d
-                touched = [seed_node]
-                heap = [(seed_d << 15) | seed_node]
+            if switched and remaining:
+                heap = [(dist[v] << 15) | v for v in touched]
+                heapify(heap)
                 while heap:
                     key = hpop(heap)
                     d = key >> 15
@@ -248,21 +259,31 @@ def main():
                         v = e & 32767
                         nd = d + (e >> 15)
                         if nd < dist[v]:
-                            if dist[v] == INF:
-                                touched.append(v)
+                            touched.append(v)
                             dist[v] = nd
                             hp(heap, (nd << 15) | v)
-            for qi in pending:
-                t = ts[qi]
-                if internal[t]:
-                    dv = dist[chains[chain_of[t]][0]]
-                    ans[qi] = dv + prefix[t] if dv != INF else -1
-                else:
-                    dv = dist[t]
-                    ans[qi] = dv if dv != INF else -1
+            if len(uniq) == len(pend):
+                for qi, t in zip(pend, uniq):
+                    dv = dist[cn_of[t]]
+                    ans[qi] = '-1' if dv == INF else str(dv + add_of[t])
+            elif len(uniq) * 2 < len(pend):
+                tans = {}
+                for t in uniq:
+                    dv = dist[cn_of[t]]
+                    tans[t] = '-1' if dv == INF else str(dv + add_of[t])
+                for qi in pend:
+                    ans[qi] = tans[ts[qi]]
+            else:
+                for qi in pend:
+                    t = ts[qi]
+                    dv = dist[cn_of[t]]
+                    ans[qi] = '-1' if dv == INF else str(dv + add_of[t])
             for v in touched:
                 dist[v] = INF
     else:
+        from heapq import heappush, heappop
+        hp = heappush
+        hpop = heappop
         for src, qlist in groups.items():
             stamp += 1
             if internal[src]:
@@ -275,17 +296,31 @@ def main():
                 seed_node = src
                 seed_d = 0
                 src_p = 0
+            uniq = []
             remaining = 0
-            pending = []
-            for qi in qlist:
-                t = ts[qi]
-                if src_ci >= 0 and chain_of[t] == src_ci and prefix[t] >= src_p:
-                    ans[qi] = prefix[t] - src_p
-                else:
-                    pending.append(qi)
-                    cn = chains[chain_of[t]][0] if internal[t] else t
-                    if tmark[cn] != stamp:
-                        tmark[cn] = stamp
+            if chains:
+                pend = []
+                for qi in qlist:
+                    t = ts[qi]
+                    if src_ci >= 0 and chain_of[t] == src_ci and prefix[t] >= src_p:
+                        ans[qi] = str(prefix[t] - src_p)
+                    else:
+                        pend.append(qi)
+                        if tseen[t] != stamp:
+                            tseen[t] = stamp
+                            uniq.append(t)
+                            cn = cn_of[t]
+                            if tmark[cn] != stamp:
+                                tmark[cn] = stamp
+                                remaining += 1
+            else:
+                pend = qlist
+                for qi in qlist:
+                    t = ts[qi]
+                    if tseen[t] != stamp:
+                        tseen[t] = stamp
+                        uniq.append(t)
+                        tmark[t] = stamp
                         remaining += 1
             dist[seed_node] = seed_d
             touched = [seed_node]
@@ -305,24 +340,30 @@ def main():
                     v = e & 32767
                     nd = d + (e >> 15)
                     if nd < dist[v]:
-                        if dist[v] == INF:
-                            touched.append(v)
+                        touched.append(v)
                         dist[v] = nd
                         hp(heap, (nd << 15) | v)
-            for qi in pending:
-                t = ts[qi]
-                if internal[t]:
-                    dv = dist[chains[chain_of[t]][0]]
-                    ans[qi] = dv + prefix[t] if dv != INF else -1
-                else:
-                    dv = dist[t]
-                    ans[qi] = dv if dv != INF else -1
+            if len(uniq) == len(pend):
+                for qi, t in zip(pend, uniq):
+                    dv = dist[cn_of[t]]
+                    ans[qi] = '-1' if dv == INF else str(dv + add_of[t])
+            elif len(uniq) * 2 < len(pend):
+                tans = {}
+                for t in uniq:
+                    dv = dist[cn_of[t]]
+                    tans[t] = '-1' if dv == INF else str(dv + add_of[t])
+                for qi in pend:
+                    ans[qi] = tans[ts[qi]]
+            else:
+                for qi in pend:
+                    t = ts[qi]
+                    dv = dist[cn_of[t]]
+                    ans[qi] = '-1' if dv == INF else str(dv + add_of[t])
             for v in touched:
                 dist[v] = INF
 
-    oid = name[:-3] if name.endswith('.in') else name
     with open(outdir + '/' + oid + '.out', 'w') as f:
-        f.write('\n'.join(map(str, ans)))
+        f.write('\n'.join(ans))
     os._exit(0)
 
 
